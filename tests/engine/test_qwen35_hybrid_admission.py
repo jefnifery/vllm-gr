@@ -436,26 +436,16 @@ def test_hybrid_user_kv_requires_batch_invariant_kernels(monkeypatch: pytest.Mon
         validate_user_kv_startup(config, CudaGRPlatform())
 
 
-@pytest.mark.parametrize(  # type: ignore[misc]
-    ("section", "field", "value", "error"),
-    [
-        ("cache_config", "enable_prefix_caching", False, "enable_prefix_caching=True"),
-        ("model_config", "enforce_eager", False, "enforce_eager"),
-    ],
-)
-def test_hybrid_user_kv_rejects_unsupported_runtime(
-    monkeypatch: pytest.MonkeyPatch, section: str, field: str, value: object, error: str
-) -> None:
+def test_hybrid_user_kv_requires_prefix_caching(monkeypatch: pytest.MonkeyPatch) -> None:
     config = _user_kv_config(monkeypatch)
-    setattr(getattr(config, section), field, value)
-    with pytest.raises(ValueError, match=error):
+    config.cache_config.enable_prefix_caching = False
+    with pytest.raises(ValueError, match="enable_prefix_caching=True"):
         validate_user_kv_startup(config, CudaGRPlatform())
 
 
 @pytest.mark.parametrize(  # type: ignore[misc]
     ("field", "value", "error"),
     [
-        ("beam_graph_enabled", True, "graphs"),
         ("prefill_graph_enabled", True, "graphs"),
         ("prefix_policy", "auto", "prefix_policy"),
         ("beam_batch_sizes", [2], "requires 1 in gr.beam_batch_sizes"),
@@ -466,6 +456,20 @@ def test_hybrid_user_kv_keeps_deployment_limits(
 ) -> None:
     config = _user_kv_config(monkeypatch, deployment={field: value})
     with pytest.raises(ValueError, match=error):
+        validate_user_kv_startup(config, CudaGRPlatform())
+
+
+def test_hybrid_user_kv_rejects_decode_graphs(monkeypatch: pytest.MonkeyPatch) -> None:
+    from vllm.config import CompilationMode, CUDAGraphMode
+
+    config = _user_kv_config(monkeypatch, deployment={"beam_graph_enabled": True})
+    config.compilation_config = SimpleNamespace(
+        mode=CompilationMode.NONE, cudagraph_mode=CUDAGraphMode.NONE
+    )
+    # Eager mode takes precedence over the Beam graph switch.
+    validate_user_kv_startup(config, CudaGRPlatform())
+    config.model_config.enforce_eager = False
+    with pytest.raises(ValueError, match="User KV requires enforce_eager=True"):
         validate_user_kv_startup(config, CudaGRPlatform())
 
 

@@ -140,6 +140,8 @@ class CudaGRPlatform(GRPlatform, CudaPlatform):
         if not envs.VLLM_BATCH_INVARIANT:
             # Default kernels round differently when Prefill runs only the suffix.
             raise ValueError("CUDA hybrid User KV requires VLLM_BATCH_INVARIANT=1")
+        if not config.model_config.enforce_eager:
+            raise ValueError("CUDA hybrid User KV requires enforce_eager=True")
         if config.model_config.is_moe:
             raise ValueError("CUDA hybrid User KV requires a dense model")
         gr_config = GRConfig.from_vllm_config(config)

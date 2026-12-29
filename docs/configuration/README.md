@@ -535,6 +535,8 @@ Start from the [Qwen3.5 configuration](#qwen35-text-beam-search-on-cuda), then:
 - Set `VLLM_BATCH_INVARIANT=1` in the environment before the engine starts.
   Startup fails without it, because the default kernels round differently when
   Prefill runs only the new tokens.
+- Keep `enforce_eager=True`. Decode graphs do not support a saved Qwen3.5
+  history yet.
 - Set `enable_prefix_caching=True`.
 - Set `prefix_match_unit=64`. The example uses `max_model_len=512`, which is
   shorter than the default checkpoint interval of the FlashInfer GDN backend
