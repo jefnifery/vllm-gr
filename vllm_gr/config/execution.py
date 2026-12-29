@@ -38,8 +38,9 @@ def validate_gr_execution_config(
 def validate_user_kv_startup(config: VllmConfig, platform: GRPlatform) -> None:
     """Check static User KV requirements before native Worker startup."""
     if getattr(getattr(config, "model_config", None), "is_hybrid", False):
-        raise ValueError("Hybrid Beam does not support User KV")
-    platform.validate_user_kv_startup(config)
+        platform.validate_hybrid_user_kv_startup(config)
+    else:
+        platform.validate_user_kv_startup(config)
     validate_gr_execution_config(config)
 
 
@@ -79,12 +80,14 @@ def _validate_hybrid_config(config: Any, execution_mode: BeamExecutionMode) -> N
             "Hybrid Beam requires fixed candidate_width=beam_width "
             "with three entries for a constraint table or one for unconstrained search"
         )
-    if (
-        config.cache_config.enable_prefix_caching
-        or deployment.prefix_policy != "off"
-        or gr.user_kv.enabled
-    ):
-        raise ValueError("Hybrid Beam does not support prefix caching or User KV")
+    if deployment.prefix_policy != "off":
+        raise ValueError("Hybrid Beam does not support prefix caching with prefix_policy")
+    if gr.user_kv.enabled:
+        # Managed histories live in native cache blocks and need their recurrent states.
+        if not config.cache_config.enable_prefix_caching:
+            raise ValueError("Hybrid Beam User KV requires enable_prefix_caching=True")
+    elif config.cache_config.enable_prefix_caching:
+        raise ValueError("Hybrid Beam supports prefix caching only with gr.user_kv.enabled=True")
 
 
 def validate_gr_execution_runtime(

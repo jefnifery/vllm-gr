@@ -8,6 +8,7 @@ from functools import cached_property
 from typing import Any
 
 import torch
+from vllm.utils.math_utils import cdiv
 
 from vllm_gr.models.beam_model_spec import BeamModelSpec, GDNLayerSpec
 from vllm_gr.ops.cuda.onela_ancestry import resolve_onela_parents
@@ -229,9 +230,14 @@ def _group_slots(
         rows = []
         for group in groups:
             ids = [r.block_ids[group] for r in requests]
-            if any(len(row) != 1 for row in ids):
-                raise ValueError("OneLA requires one native slot per prompt and GDN group")
-            slots = [row[0] for row in ids]
+            # Prefix caching keeps null blocks before the prompt's final state.
+            block_size = mapping.groups[group].block_size
+            if any(
+                len(row) not in (1, cdiv(r.prompt_len, block_size))
+                for r, row in zip(requests, ids, strict=True)
+            ):
+                raise ValueError("OneLA requires one final native slot per prompt and GDN group")
+            slots = [row[-1] for row in ids]
             if any(not 0 < slot < worker.kv_cache_config.num_blocks for slot in slots):
                 raise ValueError("OneLA requires a live, non-null GDN slot")
             if len(set(slots)) != batch:
@@ -291,7 +297,7 @@ class OneLABatch:
 
     @classmethod
     def from_prefill(cls, worker: Any, output: Any, stage: Any) -> OneLABatch:
-        # With prefix caching and chunking disabled, the Host block table
+        # Without chunked Prefill, the last Host block of each GDN group
         # identifies the same stable slots as prefill_state_indices on GPU.
         scheduled = output.scheduled_new_reqs
         by_id = {r.req_id: r for r in scheduled}
@@ -304,10 +310,11 @@ class OneLABatch:
         # Native rows may have been reordered. Decode uses the same logical
         # request order as the restored Prefill logits and full-attention KV.
         requests = [by_id[req_id] for req_id in stage.request_ids]
+        cached = stage.user_kv_cached_tokens or 0
         for request in requests:
             if (
-                request.num_computed_tokens != 0
-                or output.num_scheduled_tokens.get(request.req_id) != request.prompt_len
+                request.num_computed_tokens != cached
+                or output.num_scheduled_tokens.get(request.req_id) != request.prompt_len - cached
                 or len(request.block_ids) != len(worker._gr_beam_kv_cache_mapping.groups)
             ):
                 raise ValueError("OneLA requires a complete prompt and all native cache groups")

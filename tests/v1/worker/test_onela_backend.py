@@ -155,7 +155,7 @@ def test_prefill_binds_each_gdn_group_in_logical_batch_order(
         kv_cache_config=SimpleNamespace(num_blocks=10),
         _gr_onela_workspace=storage,
         _gr_beam_kv_cache_mapping=SimpleNamespace(
-            groups=range(3),
+            groups=[SimpleNamespace(block_size=32)] * 3,
             full_attention_group_id=1,
             layers=entries,
         ),
@@ -173,6 +173,7 @@ def test_prefill_binds_each_gdn_group_in_logical_batch_order(
     stage = SimpleNamespace(
         request_ids=tuple(r.req_id for r in requests),
         beam_params=SimpleNamespace(beam_width=3, max_tokens=3),
+        user_kv_cached_tokens=None,
     )
     batch = OneLABatch.from_prefill(worker, output, stage)
     upload.assert_called_once()

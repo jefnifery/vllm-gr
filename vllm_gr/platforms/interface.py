@@ -218,6 +218,10 @@ class GRPlatform(Platform):
         """Validate opt-in User KV settings before starting Workers."""
         raise ValueError("gr.user_kv is not supported on this platform")
 
+    def validate_hybrid_user_kv_startup(self, config: VllmConfig) -> None:
+        """Validate opt-in User KV settings for models with recurrent state."""
+        raise ValueError("Hybrid Beam does not support User KV on this platform")
+
     def get_user_kv_graph_policy(self, executor: Executor) -> UserKVGraphPolicy:
         """Read the graph policy after Worker startup and native KV validation."""
         raise NotImplementedError(f"{self.backend_id} has no User KV graph policy")

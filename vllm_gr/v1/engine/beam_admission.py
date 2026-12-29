@@ -70,10 +70,12 @@ def _validate_hybrid_request(request: BeamBatchRequest, gr_config: GRConfig) -> 
         or params.per_parent_beam_widths is not None
     ):
         raise ValueError("Hybrid Beam requires fixed beam_width and candidate_width")
+    if gr_config.user_kv.enabled:
+        return
     for item in request.items:
         sampling_params = item.request.sampling_params
         if USER_KV_EXTRA_ARG in (getattr(sampling_params, "extra_args", None) or {}):
-            raise ValueError("Hybrid Beam does not support User KV")
+            raise ValueError("Hybrid Beam User KV requires gr.user_kv.enabled=True")
 
 
 def validate_gr_submission_route(request: BeamBatchRequest, config: Any) -> None:

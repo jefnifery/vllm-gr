@@ -190,7 +190,8 @@ length, from 1 to 8 tokens. The first token comes from Prefill. A request
 with `max_tokens=1` ends there. Longer requests use
 [OneLA Decode](../design/feature/async_scheduling.md#hybrid-beam-prefill-and-decode)
 with a fixed Beam width and a four-tap GDN convolution.
-Keep the hybrid cache manager enabled and disable prefix caching explicitly.
+Keep the hybrid cache manager enabled and disable prefix caching explicitly,
+unless you enable [user-history reuse](#user-history-reuse-for-qwen35-on-cuda).
 Use the CUDA default `gr.worker_decision=True` so that the Worker prepares
 the Top-K workspace during model loading.
 Prefill runs the entire batch in one scheduling iteration. Leave
@@ -279,7 +280,7 @@ FP32 logits directly. This can change rankings near a tie.
 Use `language_model_only=True` for the multimodal wrappers and leave
 `enable_mm_embeds=False`. Precomputed embeddings keep the multimodal input
 path active even when the vision encoder is disabled. Multimodal input,
-multi-rank execution, quantization and User KV are unsupported.
+multi-rank execution and quantization are unsupported.
 The [CUDA integration test](../../tests/e2e/test_qwen35_hybrid_prefill_gpu.py)
 reads local checkpoint paths from `VLLM_GR_QWEN35_MODEL` for Qwen3.5-0.8B
 and `VLLM_GR_QWEN35_MOE_MODEL` for Qwen3.5-35B-A3B. Each checkpoint can
@@ -512,7 +513,7 @@ while preserving the same family mask and scoring semantics. Setting it to
 ### User-history KV residency
 
 Set `gr.user_kv.enabled` to `true` and provide `namespace`, `max_users`, and `max_blocks`.
-The offline Beam API retains complete pages with native prefix caching, one Ascend rank and
+On Ascend, the offline Beam API retains complete pages with native prefix caching, one Ascend rank and
 dense KV group, and exact TND Prefill and fixed-width xllm Beam Decode FULL captures for one prompt.
 
 Pass a `vllm_gr.user_kv.UserKVRef` via `GRLLM.beam_search(user_kv_refs=[ref])`.
@@ -525,6 +526,28 @@ Use `populate` to publish a version after success and `reuse` to resolve it by
 namespace, native cache salt, and user. A miss can recompute from the prompt.
 Idle histories may be evicted under cache limits or allocator pressure. A successful
 prefix-cache reset clears the directory. Busy or failed resets retain published pages.
+
+#### User-history reuse for Qwen3.5 on CUDA
+
+Dense Qwen3.5 models can keep a user history together with its GDN states.
+Start from the [Qwen3.5 configuration](#qwen35-text-beam-search-on-cuda), then:
+
+- Set `VLLM_BATCH_INVARIANT=1` in the environment before the engine starts.
+  Startup fails without it, because the default kernels round differently when
+  Prefill runs only the new tokens.
+- Set `enable_prefix_caching=True`.
+- Set `gr.user_kv` as above, and keep `constraint_mode="none"`.
+
+`populate` saves one state per GDN group at the last checkpoint position inside
+the history. With the vLLM Triton GDN backend, this position is a multiple of 64
+tokens. With the FlashInfer backend, it is a multiple of the native block size
+unless you set `prefix_match_unit`. `reuse` restarts Prefill exactly there and
+computes all later tokens. It runs a full Prefill if fewer than two tokens
+remain. Each history uses its attention pages plus one block per GDN group from
+`max_blocks`. Beam requests do not read or fill the native prefix cache.
+
+The [integration test](../../tests/e2e/test_qwen35_hybrid_user_kv_gpu.py) compares
+ordered item IDs and scores with a full Prefill in a separate process.
 
 ## Constraint table
 

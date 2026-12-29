@@ -130,6 +130,22 @@ class CudaGRPlatform(GRPlatform, CudaPlatform):
             return None
         return _cuda_hybrid_execution_mode(vllm_config, model_spec)
 
+    def validate_hybrid_user_kv_startup(self, config: VllmConfig) -> None:
+        """Admit only the eager runtime whose resumed Prefill matches a full Prefill."""
+        from vllm import envs
+
+        from vllm_gr.config import GRConfig
+        from vllm_gr.config.models import ConstraintMode, configured_constraint_mode
+
+        if not envs.VLLM_BATCH_INVARIANT:
+            # Default kernels round differently when Prefill runs only the suffix.
+            raise ValueError("CUDA hybrid User KV requires VLLM_BATCH_INVARIANT=1")
+        if config.model_config.is_moe:
+            raise ValueError("CUDA hybrid User KV requires a dense model")
+        mode = configured_constraint_mode(GRConfig.from_vllm_config(config))
+        if mode is not ConstraintMode.NONE:
+            raise ValueError("CUDA hybrid User KV requires constraint_mode='none'")
+
     def check_environment(self) -> dict[str, str]:
         from ..compat import check_vllm_runtime
 

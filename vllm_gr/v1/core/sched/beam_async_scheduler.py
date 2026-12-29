@@ -249,13 +249,16 @@ def _get_num_hybrid_blocks_to_allocate(
     num_computed_tokens: int,
     *,
     lookahead: int,
+    computed_blocks: tuple[Sequence[KVCacheBlock], ...] | None = None,
 ) -> int:
     # Mirror allocate_slots at Prefill. Full attention reserves Decode lookahead,
     # while the main-model length for native GDN state remains the prompt length.
     return manager.coordinator.get_num_blocks_to_allocate(
         request_id=request_id,
         num_tokens=num_prompt_tokens + lookahead,
-        new_computed_blocks=manager.empty_kv_cache_blocks.blocks,
+        new_computed_blocks=(
+            manager.empty_kv_cache_blocks.blocks if computed_blocks is None else computed_blocks
+        ),
         num_encoder_tokens=0,
         total_computed_tokens=num_computed_tokens,
         num_local_computed_tokens=num_computed_tokens,
@@ -284,17 +287,29 @@ def _first_prefill_cache_pins(
     for request_id in owner.request_ids:
         request = scheduler.requests[request_id]
         if mapping is not None:
+            computed = request.num_computed_tokens
+            hybrid_hit: tuple[Sequence[KVCacheBlock], ...] | None = None
             if request_id in holding_ids:
                 for group in manager.get_blocks(request_id).blocks:
                     held_block_ids.update(block.block_id for block in group if not block.is_null)
+            elif owner.user_kv is not None:
+                assert cache is not None
+                kv, computed, _ = cache.computed_blocks(owner.user_kv)
+                hybrid_hit = kv.blocks
+                for group in kv.blocks:
+                    pin_blocks.update(
+                        (block.block_id, block) for block in group if not block.is_null
+                    )
+                new_blocks += cache.num_checkpoint_blocks(owner.user_kv)
             new_blocks += _get_num_hybrid_blocks_to_allocate(
                 manager,
                 request_id,
                 request.num_prompt_tokens,
-                request.num_computed_tokens,
+                computed,
                 lookahead=owner.max_decode_steps,
+                computed_blocks=hybrid_hit,
             )
-            prefill_tokens += max(0, request.num_prompt_tokens - request.num_computed_tokens)
+            prefill_tokens += max(0, request.num_prompt_tokens - computed)
             continue
         extent = cdiv(request.num_prompt_tokens + owner.max_decode_steps, block_size)
         if request_id in holding_ids:
@@ -383,19 +398,34 @@ def _user_kv_allocation(
     allocate = manager.allocate_slots
 
     managed_request_id = owner.request_ids[0] if owner is not None and user_kv is not None else None
-    lookup = manager.get_computed_blocks if planned_prefill else None
+    # OneLA leaves Decode states out of native blocks, so hybrid Beam requests
+    # never exchange blocks with the native prefix cache.
+    hybrid_ids = (
+        frozenset(owner.request_ids)
+        if owner is not None and getattr(scheduler, "beam_kv_cache_mapping", None) is not None
+        else frozenset()
+    )
+    lookup = manager.get_computed_blocks if planned_prefill or hybrid_ids else None
     failed_prefill = False
 
     def computed_blocks(request, max_cache_hit_length=None):
-        assert user_kv is not None and lookup is not None
-        if request.request_id == managed_request_id:
+        assert lookup is not None
+        if planned_prefill and request.request_id == managed_request_id:
+            assert user_kv is not None
             return cache.computed_blocks(user_kv)
+        if request.request_id in hybrid_ids:
+            return manager.empty_kv_cache_blocks, 0, 0
         return lookup(request, max_cache_hit_length)
 
     def allocate_with_history(request, num_new_tokens, *args, **kwargs):
         nonlocal failed_prefill
         managed = managed_request_id is not None and request.request_id == managed_request_id
-        if managed:
+        checkpoint_blocks = (
+            cache.num_checkpoint_blocks(user_kv) if user_kv and managed and planned_prefill else 0
+        )
+        if checkpoint_blocks:
+            kwargs["reserved_blocks"] = kwargs.get("reserved_blocks", 0) + checkpoint_blocks
+        if managed or request.request_id in hybrid_ids:
             # The async output path caches the prompt after successful sampling.
             # A pre-replay rejection produces no tokens and must leave no new APC entries.
             kwargs["delay_cache_blocks"] = True
@@ -403,8 +433,10 @@ def _user_kv_allocation(
         source = user_kv.source if user_kv is not None else None
         while result is None and cache.evict_idle(source):
             result = allocate(request, num_new_tokens, *args, **kwargs)
-        if managed and lookup is not None:
+        if managed and planned_prefill:
             failed_prefill = result is None
+            if user_kv and checkpoint_blocks and result is not None:
+                cache.reserve_checkpoints(user_kv, request.request_id)
         return result
 
     try:
@@ -489,10 +521,17 @@ def gr_admission(scheduler: Any) -> Iterator[None]:
     owner_id_set = frozenset(owner_ids)
     with _user_kv_allocation(scheduler, owner, cache, planned_prefill=issue and planned_user_kv):
         allocate = manager.allocate_slots
+        hybrid_caching = (
+            cache is not None and getattr(scheduler, "beam_kv_cache_mapping", None) is not None
+        )
 
         def reserve(request, num_new_tokens, *args, **kwargs):
             if request.request_id not in owner_id_set:
                 raise RuntimeError("Asynchronous scheduling allocation escaped the execution owner")
+            if hybrid_caching and request.num_computed_tokens >= request.num_prompt_tokens:
+                # Prefill reserved all attention pages. Native growth would retire
+                # the prompt states that OneLA still reads.
+                return manager.empty_kv_cache_blocks
             computed = request.num_computed_tokens + kwargs.get("num_new_computed_tokens", 0)
             extent = request.num_prompt_tokens + owner.max_decode_steps
             kwargs["num_lookahead_tokens"] = max(0, extent - computed - num_new_tokens)
@@ -647,7 +686,11 @@ def consume_gr_retirement(scheduler: Any, output: Any, model_output: Any) -> GRS
 
 
 def _install_gr_prompt_cache_guard(scheduler: Any) -> None:
-    """Cap native async output caching as well as schedule-time caching."""
+    """Cap native async output caching as well as schedule-time caching.
+
+    Hybrid Beam requests publish nothing: their state blocks keep the prompt state
+    while OneLA advances Decode, so native block hashes would name the wrong state.
+    """
     manager = getattr(scheduler, "kv_cache_manager", None)
     original = getattr(manager, "cache_blocks", None)
     if (
@@ -657,11 +700,27 @@ def _install_gr_prompt_cache_guard(scheduler: Any) -> None:
     ):
         return
 
+    hybrid = (
+        getattr(scheduler, "beam_kv_cache_mapping", None) is not None and manager.enable_caching
+    )
+
     def cache_prompt(request: Any, num_computed_tokens: int) -> Any:
         if getattr(request, "gr_batch_request", None) is not None:
+            if hybrid:
+                return None
             num_computed_tokens = min(num_computed_tokens, request.num_prompt_tokens)
         return original(request, num_computed_tokens)
 
+    def skip_beam_request(cache_on_free: Callable[[Any], None]) -> Callable[[Any], None]:
+        def cache_ordinary(request: Any) -> None:
+            if getattr(request, "gr_batch_request", None) is None:
+                cache_on_free(request)
+
+        return cache_ordinary
+
+    if hybrid:
+        for native in manager.coordinator.single_type_managers:
+            native.cache_blocks_on_free = skip_beam_request(native.cache_blocks_on_free)
     manager.cache_blocks = cache_prompt
     manager._gr_prompt_cache_guard = True
 
@@ -694,7 +753,7 @@ def _prepare_validated_session(scheduler: Any, request: BeamBatchRequest) -> GRS
                 continue
             cache = get_user_kv_cache(scheduler)
             if cache is None or len(request.items) != 1:
-                raise GRAdmissionError("user_kv requires opt-in Ascend Beam with B=1")
+                raise GRAdmissionError("user_kv requires opt-in at startup and B=1")
             params = request.beam_params
             widths = (params.dynamic_beam_widths or ()) + (params.per_parent_beam_widths or ())
             if any(width != params.beam_width for width in widths):
@@ -733,7 +792,7 @@ def _prepare_validated_session(scheduler: Any, request: BeamBatchRequest) -> GRS
     manager = getattr(scheduler, "kv_cache_manager", None)
     if manager is not None:
         mapping = getattr(scheduler, "beam_kv_cache_mapping", None)
-        if mapping is not None and manager.enable_caching:
+        if mapping is not None and manager.enable_caching and get_user_kv_cache(scheduler) is None:
             raise GRAdmissionError("Hybrid Beam Prefill requires prefix caching disabled")
         pool = manager.block_pool
         block_size = scheduler.cache_config.block_size
@@ -745,6 +804,9 @@ def _prepare_validated_session(scheduler: Any, request: BeamBatchRequest) -> GRS
                 raise GRAdmissionError(
                     "Asynchronous scheduling request exceeds the total native KV capacity"
                 )
+            if manager.enable_caching:
+                # Cached or evictable history can change the need, so first Prefill checks it.
+                continue
             if mapping is not None:
                 required_blocks += _get_num_hybrid_blocks_to_allocate(
                     manager, engine_request.request_id, num_prompt_tokens, 0, lookahead=decode_steps
@@ -752,7 +814,7 @@ def _prepare_validated_session(scheduler: Any, request: BeamBatchRequest) -> GRS
             else:
                 required_blocks += (extent + block_size - 1) // block_size
         watermark = manager.watermark_blocks if len(engine_requests) > 1 else 0
-        if not manager.enable_caching and required_blocks + watermark > pool.num_gpu_blocks - 1:
+        if required_blocks + watermark > pool.num_gpu_blocks - 1:
             raise GRAdmissionError(
                 "Asynchronous scheduling batch exceeds the total native KV capacity"
             )

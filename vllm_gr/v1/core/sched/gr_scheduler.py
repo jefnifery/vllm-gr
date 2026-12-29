@@ -523,6 +523,14 @@ class GRSchedulerMixin(_SchedulerBase):
             reset_running_requests=reset_running_requests,
         )
 
+    def _mamba_block_aligned_split(
+        self, request: Request, num_new_tokens: int, *args: Any, **kwargs: Any
+    ) -> int:
+        """Beam Prefill runs whole and exports its state checkpoint internally."""
+        if getattr(request, "gr_batch_request", None) is not None:
+            return num_new_tokens
+        return super()._mamba_block_aligned_split(request, num_new_tokens, *args, **kwargs)
+
     def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
         if self._gr_adding is not None:
             raise RuntimeError("Cannot schedule during GR batch admission")
@@ -534,6 +542,9 @@ class GRSchedulerMixin(_SchedulerBase):
 
             def cache_prompt_blocks(request, num_computed_tokens):
                 if getattr(request, "gr_batch_request", None) is not None:
+                    if self.beam_kv_cache_mapping is not None:
+                        # Native block hashes cannot describe OneLA's prompt states.
+                        return None
                     num_computed_tokens = min(num_computed_tokens, request.num_prompt_tokens)
                 return original_cache_blocks(request, num_computed_tokens)
 

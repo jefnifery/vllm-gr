@@ -244,6 +244,8 @@ uses the standard async scheduler or an explicit platform composition
 with GRSchedulerMixin. Engines without Beam retain their native scheduler selection.
 The manager prompt guard persists across output handling. The coordinator
 guard and allocation overrides are restored when scheduling exits.
+For hybrid models with User KV, the same guards keep Beam requests out of the
+native prefix cache, including `cache_blocks_on_free` on each group manager.
 
 The scheduler delegates User KV work to the Beam scheduler lifecycle.
 During native scheduling, it supplies computed blocks and retries allocation

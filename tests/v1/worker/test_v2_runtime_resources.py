@@ -212,7 +212,9 @@ def test_onela_cache_reinitialization_rebinds_prompt_views_only_after_drain() ->
         scheduled_new_reqs=[other, request], num_scheduled_tokens={"r": 7, "s": 3}
     )
     stage = SimpleNamespace(
-        request_ids=("r", "s"), beam_params=SimpleNamespace(beam_width=4, max_tokens=3)
+        request_ids=("r", "s"),
+        beam_params=SimpleNamespace(beam_width=4, max_tokens=3),
+        user_kv_cached_tokens=None,
     )
 
     def bind_cache(runner: Any) -> None:
@@ -220,7 +222,7 @@ def test_onela_cache_reinitialization_rebinds_prompt_views_only_after_drain() ->
         runner._gr_beam_kv_cache_mapping = SimpleNamespace(
             full_attention_group_id=0,
             full_attention_layer_names=(),
-            groups=(object(), object()),
+            groups=(SimpleNamespace(block_size=4), SimpleNamespace(block_size=4)),
             layers=(SimpleNamespace(layer_name="gdn", layer_idx=0, kv_cache_group_id=1),),
         )
 
@@ -236,6 +238,24 @@ def test_onela_cache_reinitialization_rebinds_prompt_views_only_after_drain() ->
     with pytest.raises(ValueError, match="non-null"):
         OneLABatch.from_prefill(worker, output, stage)
     request.block_ids = ([2], [1])
+    # A cached prompt keeps its final state in the last block and runs only the suffix.
+    # A managed history always runs alone.
+    batch = output.scheduled_new_reqs, stage.request_ids
+    output.scheduled_new_reqs, stage.request_ids = [request], ("r",)
+    request.block_ids, request.num_computed_tokens = ([2, 1], [0, 1]), 4
+    output.num_scheduled_tokens["r"] = 3
+    with pytest.raises(ValueError, match="complete prompt"):
+        OneLABatch.from_prefill(worker, output, stage)
+    stage.user_kv_cached_tokens = 4
+    cached = OneLABatch.from_prefill(worker, output, stage).layers["gdn"]
+    assert cached.prompt_slots.tolist() == [1]
+    request.block_ids = ([2, 1], [0, 0, 1])
+    with pytest.raises(ValueError, match="one final native slot"):
+        OneLABatch.from_prefill(worker, output, stage)
+    request.block_ids, request.num_computed_tokens = ([2], [1]), 0
+    output.num_scheduled_tokens["r"] = 7
+    stage.user_kv_cached_tokens = None
+    output.scheduled_new_reqs, stage.request_ids = batch
     owner.onela = OneLABatch.from_prefill(worker, output, stage)
     old = owner.onela.layers["gdn"]
     graph = worker._beam_decode_graph

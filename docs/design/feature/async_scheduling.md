@@ -147,6 +147,17 @@ convolution tails with the physical page strides, including any padding.
 A sequence-first convolution cache only needs a view that swaps the last
 two axes. No prompt state is copied or read back to the Host.
 
+With [user-history reuse](../../configuration/README.md#user-history-reuse-for-qwen35-on-cuda),
+native prefix caching is on and the last block of each GDN group holds the
+final prompt state. A `populate` Prefill also exports the state at the end of
+the history into one extra block per GDN group, without splitting Prefill.
+[UserKVCache](../../../vllm_gr/v1/core/user_kv_cache.py) publishes these blocks
+together with the attention pages after the session succeeds. A `reuse` Prefill
+gets both through native block lookup, and native copy-on-write protects a
+partly filled last page. Decode skips native allocation, because growth would
+retire the prompt states that OneLA reads. Beam requests never publish native
+block hashes, since their GDN blocks do not follow Decode.
+
 [OneLA](../../../vllm_gr/v1/worker/cuda/onela_backend.py) replaces only
 the GDN core in the current Decode forward context. Projections, gating,
 normalization and the MLP stay in the model. Full attention uses the Beam
