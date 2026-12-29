@@ -536,7 +536,12 @@ Start from the [Qwen3.5 configuration](#qwen35-text-beam-search-on-cuda), then:
   Startup fails without it, because the default kernels round differently when
   Prefill runs only the new tokens.
 - Set `enable_prefix_caching=True`.
+- Set `prefix_match_unit=64`. The example uses `max_model_len=512`, which is
+  shorter than the default checkpoint interval of the FlashInfer GDN backend
+  on H100 (576 tokens for Qwen3.5-0.8B).
 - Set `gr.user_kv` as above, and keep `constraint_mode="none"`.
+- Keep `1` in `gr.beam_batch_sizes`. A request with a history runs alone, and
+  the other sizes serve requests without one.
 
 `populate` saves one state per GDN group at the last checkpoint position inside
 the history. With the vLLM Triton GDN backend, this position is a multiple of 64
@@ -544,7 +549,9 @@ tokens. With the FlashInfer backend, it is a multiple of the native block size
 unless you set `prefix_match_unit`. `reuse` restarts Prefill exactly there and
 computes all later tokens. It runs a full Prefill if fewer than two tokens
 remain. Each history uses its attention pages plus one block per GDN group from
-`max_blocks`. Beam requests do not read or fill the native prefix cache.
+`max_blocks`. Startup fails if `max_blocks` or `max_model_len` is too small to
+save and reuse the shortest possible history. Beam requests do not read or fill
+the native prefix cache.
 
 The [integration test](../../tests/e2e/test_qwen35_hybrid_user_kv_gpu.py) compares
 ordered item IDs and scores with a full Prefill in a separate process.

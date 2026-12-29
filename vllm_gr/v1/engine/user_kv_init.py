@@ -6,6 +6,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
+from vllm.utils.math_utils import cdiv
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, MambaManager
 from vllm.v1.kv_cache_interface import AttentionSpec
 
@@ -47,6 +48,27 @@ def _hybrid_history_layout(
     return HistoryLayout(attention_group_id, state_group_ids, alignments.pop())
 
 
+def _validate_smallest_history(
+    layout: HistoryLayout, block_size: int, max_blocks: int, max_model_len: int
+) -> None:
+    """Reject limits under which no history can be saved and then reused."""
+    min_blocks = cdiv(layout.alignment, block_size) + len(layout.state_group_ids)
+    if max_blocks < min_blocks:
+        raise ValueError(
+            f"gr.user_kv.max_blocks={max_blocks} cannot hold one history. "
+            f"The smallest history needs {min_blocks} blocks"
+        )
+    # Reuse needs two tokens after the checkpoint, and Beam admission keeps every
+    # request below max_model_len.
+    min_model_len = layout.alignment + 3
+    if max_model_len < min_model_len:
+        raise ValueError(
+            f"gr.user_kv saves histories in steps of {layout.alignment} tokens, which requires "
+            f"max_model_len >= {min_model_len}, got {max_model_len}. "
+            "Increase max_model_len or set a smaller prefix_match_unit"
+        )
+
+
 def init_user_kv_cache(engine: Any, config: GRConfig) -> None:
     """Validate native storage before probing captured graphs or binding the directory."""
     from vllm_gr.platforms import get_current_gr_platform
@@ -86,6 +108,7 @@ def init_user_kv_cache(engine: Any, config: GRConfig) -> None:
     if mapping is not None:
         # Startup validation admits hybrid User KV only without captured graphs.
         layout = _hybrid_history_layout(groups, mapping.full_attention_group_id, block_size)
+        _validate_smallest_history(layout, block_size, max_blocks, manager.max_model_len)
         policy = EagerUserKVPolicy()
     else:
         platform = get_current_gr_platform(required=False)

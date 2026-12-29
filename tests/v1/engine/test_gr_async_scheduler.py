@@ -422,8 +422,8 @@ def test_hybrid_decode_reserves_lookahead_and_holds_all_groups_until_abort_drain
     assert scheduler.is_gr_session_retired(session.session_id)
 
 
-def _submit_hybrid_prefill(scheduler, operation, prompt, history, uid="a"):
-    batch = make_batch_request(3, prompt_token_ids=prompt)
+def _submit_hybrid_prefill(scheduler, operation, prompt, history, uid="a", max_tokens=3):
+    batch = make_batch_request(max_tokens, prompt_token_ids=prompt)
     request = batch.items[0].request
     ref = UserKVRef(uid, "v1", len(history), history_token_digest(history), operation)
     request.sampling_params.extra_args = {USER_KV_EXTRA_ARG: ref.to_wire()}
@@ -436,8 +436,8 @@ def _submit_hybrid_prefill(scheduler, operation, prompt, history, uid="a"):
     return add_gr_session(scheduler, batch), native
 
 
-def _allocate_hybrid_prefill(scheduler, operation, prompt, history, uid="a"):
-    session, native = _submit_hybrid_prefill(scheduler, operation, prompt, history, uid)
+def _allocate_hybrid_prefill(scheduler, operation, prompt, history, **options):
+    session, native = _submit_hybrid_prefill(scheduler, operation, prompt, history, **options)
     return session, native, _allocate_submitted_prefill(scheduler, session, native)
 
 
@@ -572,19 +572,22 @@ def test_hybrid_user_kv_releases_unpublished_states_and_skips_one_token_suffix()
         _allocate_hybrid_prefill(scheduler, "populate", list(range(7)), list(range(7)))
 
 
-def _hybrid_user_kv(num_blocks):
+def _hybrid_user_kv(num_blocks, *, max_blocks=8, max_model_len=256):
     scheduler = _hybrid_scheduler(moe=False, max_steps=3, num_blocks=num_blocks, user_kv=True)
     scheduler.max_num_scheduled_tokens = 4096
+    scheduler.kv_cache_manager.max_model_len = max_model_len
     engine = SimpleNamespace(
         scheduler=scheduler,
         vllm_config=SimpleNamespace(attention_config=SimpleNamespace(use_non_causal=False)),
     )
-    init_user_kv_cache(engine, GRConfig.from_vllm_config(scheduler.vllm_config))
+    config = GRConfig.from_vllm_config(scheduler.vllm_config)
+    config = replace(config, user_kv=replace(config.user_kv, max_blocks=max_blocks))
+    init_user_kv_cache(engine, config)
     return scheduler, scheduler._gr_user_kv_cache
 
 
-def _save_hybrid_history(scheduler, prompt, history, uid="a"):
-    session, native, _ = _allocate_hybrid_prefill(scheduler, "populate", prompt, history, uid)
+def _save_hybrid_history(scheduler, prompt, history, **options):
+    session, native, _ = _allocate_hybrid_prefill(scheduler, "populate", prompt, history, **options)
     manager = scheduler.kv_cache_manager
     manager.block_pool.free_blocks(manager.take_mamba_prefill_checkpoints()[1])
     attention = manager.get_block_ids(native.request_id)[1]
@@ -592,6 +595,24 @@ def _save_hybrid_history(scheduler, prompt, history, uid="a"):
     cache.stage(session.user_kv, native.request_id, tuple(attention))
     assert cache.publish(session.user_kv)
     _finish_hybrid_request(scheduler, session, native)
+
+
+@pytest.mark.l1
+def test_hybrid_user_kv_startup_requires_room_for_one_history() -> None:
+    # States are saved every 8 tokens. One history takes 1 attention page and 2 states.
+    with pytest.raises(ValueError, match="needs 3 blocks"):
+        _hybrid_user_kv(20, max_blocks=2)
+    with pytest.raises(ValueError, match="max_model_len >= 11, got 10"):
+        _hybrid_user_kv(20, max_model_len=10)
+    # The smallest accepted limits can save a history and reuse it.
+    scheduler, cache = _hybrid_user_kv(20, max_blocks=3, max_model_len=11)
+    history = list(range(8))
+    _save_hybrid_history(scheduler, [*history, 1], history, max_tokens=1)
+    assert len(cache._entries) == 1
+    _, _, computed = _allocate_hybrid_prefill(
+        scheduler, "reuse", [*history, 1, 2], history, max_tokens=1
+    )
+    assert computed == 8
 
 
 @pytest.mark.l1

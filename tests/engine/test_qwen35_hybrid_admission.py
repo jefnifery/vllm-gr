@@ -458,6 +458,7 @@ def test_hybrid_user_kv_rejects_unsupported_runtime(
         ("beam_graph_enabled", True, "graphs"),
         ("prefill_graph_enabled", True, "graphs"),
         ("prefix_policy", "auto", "prefix_policy"),
+        ("beam_batch_sizes", [2], "requires 1 in gr.beam_batch_sizes"),
     ],
 )
 def test_hybrid_user_kv_keeps_deployment_limits(
@@ -466,6 +467,14 @@ def test_hybrid_user_kv_keeps_deployment_limits(
     config = _user_kv_config(monkeypatch, deployment={field: value})
     with pytest.raises(ValueError, match=error):
         validate_user_kv_startup(config, CudaGRPlatform())
+
+
+def test_hybrid_user_kv_allows_larger_batches_for_other_requests(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config = _user_kv_config(monkeypatch, deployment={"beam_batch_sizes": [1, 2]})
+    validate_user_kv_startup(config, CudaGRPlatform())
+    validate_gr_request(make_multi_batch_request(3), config=config)
 
 
 def test_hybrid_user_kv_rejects_moe_and_tables(monkeypatch: pytest.MonkeyPatch) -> None:

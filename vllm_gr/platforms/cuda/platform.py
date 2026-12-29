@@ -142,9 +142,12 @@ class CudaGRPlatform(GRPlatform, CudaPlatform):
             raise ValueError("CUDA hybrid User KV requires VLLM_BATCH_INVARIANT=1")
         if config.model_config.is_moe:
             raise ValueError("CUDA hybrid User KV requires a dense model")
-        mode = configured_constraint_mode(GRConfig.from_vllm_config(config))
-        if mode is not ConstraintMode.NONE:
+        gr_config = GRConfig.from_vllm_config(config)
+        if configured_constraint_mode(gr_config) is not ConstraintMode.NONE:
             raise ValueError("CUDA hybrid User KV requires constraint_mode='none'")
+        if 1 not in gr_config.deployment.beam_batch_sizes:
+            # Requests with a history run alone. Other sizes can serve ordinary requests.
+            raise ValueError("CUDA hybrid User KV requires 1 in gr.beam_batch_sizes")
 
     def check_environment(self) -> dict[str, str]:
         from ..compat import check_vllm_runtime
