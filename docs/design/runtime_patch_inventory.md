@@ -246,12 +246,17 @@ The manager prompt guard persists across output handling. The coordinator
 guard and allocation overrides are restored when scheduling exits.
 For hybrid models with User KV, the same guards keep Beam requests out of the
 native prefix cache, including `cache_blocks_on_free` on each group manager.
+While it estimates or allocates blocks for these requests, the scheduler also
+clears `MambaManager.has_prefill_checkpoint_blocks`. Native code never creates
+their checkpoints, so counting them would reject requests that fit.
 
 The scheduler delegates User KV work to the Beam scheduler lifecycle.
 During native scheduling, it supplies computed blocks and retries allocation
 after reclaiming idle history. If an idle hit pins unused pages and blocks
 the first Prefill allocation, the scheduler may reclaim the hit and try one
-cold Prefill on the next schedule. An unserviceable request finishes through
+cold Prefill on the next schedule. A hybrid hit also pins the blocks that it
+copies. If it exceeds the whole pool but a full Prefill fits, the scheduler
+uses the same retry. An unserviceable request finishes through
 the User KV admission failure path. The lifecycle publishes staged history
 only after the Worker has retired and the session has succeeded. A busy reset is rejected,
 and a failed native reset restores the directory pins.

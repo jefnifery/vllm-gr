@@ -6,7 +6,8 @@
 from __future__ import annotations
 
 from collections import OrderedDict
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Protocol
 
@@ -80,6 +81,27 @@ class UserKVSessionState:
     pending: _History | None = None
     checkpoints: tuple[KVCacheBlock, ...] = ()
     retry_cold_prefill: bool = False
+
+
+@contextmanager
+def without_native_checkpoints(manager: KVCacheManager) -> Iterator[None]:
+    """Drop native Prefill checkpoints from block estimates.
+
+    Beam allocation delays native caching, so native code never creates them,
+    but its estimate still adds one block per state group.
+    """
+    natives = [
+        native
+        for native in manager.coordinator.single_type_managers
+        if isinstance(native, MambaManager) and native.has_prefill_checkpoint_blocks
+    ]
+    for native in natives:
+        native.has_prefill_checkpoint_blocks = False
+    try:
+        yield
+    finally:
+        for native in natives:
+            native.has_prefill_checkpoint_blocks = True
 
 
 class UserKVCache:
@@ -226,14 +248,24 @@ class UserKVCache:
                 return True
         return False
 
-    def prepare_cold_prefill_retry(self, state: UserKVSessionState, prompt_length: int) -> bool:
-        """Reclaim an idle hit that pins extra pages after a failed native allocation."""
+    def can_reclaim_source(self, state: UserKVSessionState) -> bool:
+        source = state.source
+        return source is not None and self._entries.get(state.key) is source and self._idle(source)
+
+    def prepare_cold_prefill_retry(
+        self, state: UserKVSessionState, prompt_length: int, *, hit_exceeds_capacity: bool = False
+    ) -> bool:
+        """Reclaim an idle hit that pins extra pages after a failed native allocation.
+
+        A fully used hit normally waits for other blocks to become free. Set
+        ``hit_exceeds_capacity`` if it cannot fit even in an empty pool.
+        """
         if state.retry_cold_prefill:
             raise ValueError("user_kv could not reserve KV capacity on the cold Prefill retry")
         source = state.source
-        if source is None or state.computed_tokens >= source.tokens:
+        if source is None or (state.computed_tokens >= source.tokens and not hit_exceeds_capacity):
             return False
-        if self._entries.get(state.key) is not source or not self._idle(source):
+        if not self.can_reclaim_source(state):
             raise ValueError("user_kv cannot safely reclaim its history for a cold Prefill retry")
         self.graph_policy.validate_prefill(prompt_length, prompt_length)
         self._remove(state.key)

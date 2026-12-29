@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from typing import TYPE_CHECKING, Any
 
 from vllm.logger import init_logger
@@ -51,7 +51,7 @@ from vllm_gr.v1.core.sched.beam_session import (
     GRSessionStatus,
     GRStageCompletion,
 )
-from vllm_gr.v1.core.user_kv_cache import get_user_kv_cache
+from vllm_gr.v1.core.user_kv_cache import get_user_kv_cache, without_native_checkpoints
 from vllm_gr.v1.engine.beam_admission import validate_gr_request
 
 if TYPE_CHECKING:
@@ -253,19 +253,20 @@ def _get_num_hybrid_blocks_to_allocate(
 ) -> int:
     # Mirror allocate_slots at Prefill. Full attention reserves Decode lookahead,
     # while the main-model length for native GDN state remains the prompt length.
-    return manager.coordinator.get_num_blocks_to_allocate(
-        request_id=request_id,
-        num_tokens=num_prompt_tokens + lookahead,
-        new_computed_blocks=(
-            manager.empty_kv_cache_blocks.blocks if computed_blocks is None else computed_blocks
-        ),
-        num_encoder_tokens=0,
-        total_computed_tokens=num_computed_tokens,
-        num_local_computed_tokens=num_computed_tokens,
-        num_tokens_main_model=num_prompt_tokens,
-        prefill_end=num_prompt_tokens,
-        num_prompt_tokens=num_prompt_tokens,
-    )
+    with without_native_checkpoints(manager):
+        return manager.coordinator.get_num_blocks_to_allocate(
+            request_id=request_id,
+            num_tokens=num_prompt_tokens + lookahead,
+            new_computed_blocks=(
+                manager.empty_kv_cache_blocks.blocks if computed_blocks is None else computed_blocks
+            ),
+            num_encoder_tokens=0,
+            total_computed_tokens=num_computed_tokens,
+            num_local_computed_tokens=num_computed_tokens,
+            num_tokens_main_model=num_prompt_tokens,
+            prefill_end=num_prompt_tokens,
+            num_prompt_tokens=num_prompt_tokens,
+        )
 
 
 def _first_prefill_cache_pins(
@@ -362,7 +363,35 @@ def _first_prefill_cache_pins(
     return tuple(pin_blocks.values())
 
 
-def _retry_user_kv_prefill(scheduler: Any, owner: GRSessionState, cache: UserKVCache) -> None:
+def _only_cold_prefill_fits(scheduler: Any, owner: GRSessionState, cache: UserKVCache) -> bool:
+    """Check a hybrid hit that exceeds the pool because it copies the blocks it pins."""
+    if getattr(scheduler, "beam_kv_cache_mapping", None) is None:
+        return False
+    assert owner.user_kv is not None
+    if not cache.can_reclaim_source(owner.user_kv):
+        return False
+    request = scheduler.requests[owner.request_ids[0]]
+    manager = scheduler.kv_cache_manager
+    blocks = _get_num_hybrid_blocks_to_allocate(
+        manager,
+        request.request_id,
+        request.num_prompt_tokens,
+        0,
+        lookahead=owner.max_decode_steps,
+    )
+    return (
+        request.num_prompt_tokens <= _prefill_token_budget(scheduler)
+        and blocks <= manager.block_pool.num_gpu_blocks - 1
+    )
+
+
+def _retry_user_kv_prefill(
+    scheduler: Any,
+    owner: GRSessionState,
+    cache: UserKVCache,
+    *,
+    hit_exceeds_capacity: bool = False,
+) -> None:
     user_kv = owner.user_kv
     assert user_kv is not None
     if (
@@ -373,7 +402,9 @@ def _retry_user_kv_prefill(scheduler: Any, owner: GRSessionState, cache: UserKVC
         return
     prompt_length = scheduler.requests[owner.request_ids[0]].num_prompt_tokens
     try:
-        if not cache.prepare_cold_prefill_retry(user_kv, prompt_length):
+        if not cache.prepare_cold_prefill_retry(
+            user_kv, prompt_length, hit_exceeds_capacity=hit_exceeds_capacity
+        ):
             return
     except ValueError as error:
         _begin_terminal_drain(owner, _make_failure_result(owner, "user_kv_admission", str(error)))
@@ -429,10 +460,12 @@ def _user_kv_allocation(
             # The async output path caches the prompt after successful sampling.
             # A pre-replay rejection produces no tokens and must leave no new APC entries.
             kwargs["delay_cache_blocks"] = True
-        result = allocate(request, num_new_tokens, *args, **kwargs)
         source = user_kv.source if user_kv is not None else None
-        while result is None and cache.evict_idle(source):
+        hybrid = request.request_id in hybrid_ids
+        with without_native_checkpoints(manager) if hybrid else nullcontext():
             result = allocate(request, num_new_tokens, *args, **kwargs)
+            while result is None and cache.evict_idle(source):
+                result = allocate(request, num_new_tokens, *args, **kwargs)
         if managed and planned_prefill:
             failed_prefill = result is None
             if user_kv and checkpoint_blocks and result is not None:
@@ -490,14 +523,21 @@ def gr_admission(scheduler: Any) -> Iterator[None]:
                 planned_user_kv = True
             planned_pins = _first_prefill_cache_pins(scheduler, owner, cache)
         except GRAdmissionError as error:
-            failure_code = (
-                PREFILL_BUDGET_EXCEEDED_CODE
-                if isinstance(error, _PrefillBudgetExceeded)
-                else ADMISSION_REJECTED_CODE
-            )
-            _begin_terminal_drain(
-                owner, admission_rejected(owner.session_id, str(error), code=failure_code)
-            )
+            over_budget = isinstance(error, _PrefillBudgetExceeded)
+            if (
+                planned_user_kv
+                and not over_budget
+                and cache is not None
+                and _only_cold_prefill_fits(scheduler, owner, cache)
+            ):
+                _retry_user_kv_prefill(scheduler, owner, cache, hit_exceeds_capacity=True)
+            else:
+                failure_code = (
+                    PREFILL_BUDGET_EXCEEDED_CODE if over_budget else ADMISSION_REJECTED_CODE
+                )
+                _begin_terminal_drain(
+                    owner, admission_rejected(owner.session_id, str(error), code=failure_code)
+                )
             issue = False
         except ValueError as error:
             if owner.user_kv is None:
