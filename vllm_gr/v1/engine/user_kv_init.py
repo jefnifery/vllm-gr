@@ -7,9 +7,11 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any
 
 from vllm.utils.math_utils import cdiv
+from vllm.v1.core.kv_cache_utils import KVCacheBlock
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, MambaManager
 from vllm.v1.kv_cache_interface import AttentionSpec
 
+from vllm_gr.v1.core.sched.beam_async_scheduler import get_num_hybrid_blocks_to_allocate
 from vllm_gr.v1.core.user_kv_cache import (
     EagerUserKVPolicy,
     HistoryLayout,
@@ -18,6 +20,7 @@ from vllm_gr.v1.core.user_kv_cache import (
 )
 
 if TYPE_CHECKING:
+    from vllm.v1.core.kv_cache_manager import KVCacheManager
     from vllm.v1.kv_cache_interface import KVCacheGroup
 
     from vllm_gr.config.models import GRConfig
@@ -49,10 +52,13 @@ def _hybrid_history_layout(
 
 
 def _validate_smallest_history(
-    layout: HistoryLayout, block_size: int, max_blocks: int, max_model_len: int
+    manager: KVCacheManager, layout: HistoryLayout, block_size: int, max_blocks: int
 ) -> None:
     """Reject limits under which no history can be saved and then reused."""
-    min_blocks = cdiv(layout.alignment, block_size) + len(layout.state_group_ids)
+    max_model_len = manager.max_model_len
+    pages = cdiv(layout.alignment, block_size)
+    states = len(layout.state_group_ids)
+    min_blocks = pages + states
     if max_blocks < min_blocks:
         raise ValueError(
             f"gr.user_kv.max_blocks={max_blocks} cannot hold one history. "
@@ -66,6 +72,28 @@ def _validate_smallest_history(
             f"gr.user_kv saves histories in steps of {layout.alignment} tokens, which requires "
             f"max_model_len >= {min_model_len}, got {max_model_len}. "
             "Increase max_model_len or set a smaller prefix_match_unit"
+        )
+    # The history and the request that saves or reuses it hold blocks together.
+    # Take the shortest prompts and one output token, which needs no lookahead.
+    request_id = "user-kv-startup"
+    populate = states + get_num_hybrid_blocks_to_allocate(
+        manager, request_id, layout.alignment + 1, 0, lookahead=0
+    )
+    # Only the hit's length matters here. A pinned block is never evictable.
+    pinned = [KVCacheBlock(block_id=1, ref_cnt=1)] * pages
+    reuse = min_blocks + get_num_hybrid_blocks_to_allocate(
+        manager,
+        request_id,
+        layout.alignment + 2,
+        layout.alignment,
+        lookahead=0,
+        computed_blocks=(pinned,) * (states + 1),
+    )
+    usable = manager.block_pool.num_gpu_blocks - 1
+    if max(populate, reuse) > usable:
+        raise ValueError(
+            f"gr.user_kv needs {max(populate, reuse)} native KV blocks to save and reuse the "
+            f"smallest history, but only {usable} are available. Increase the KV cache memory"
         )
 
 
@@ -108,7 +136,7 @@ def init_user_kv_cache(engine: Any, config: GRConfig) -> None:
     if mapping is not None:
         # Startup validation admits hybrid User KV only without captured graphs.
         layout = _hybrid_history_layout(groups, mapping.full_attention_group_id, block_size)
-        _validate_smallest_history(layout, block_size, max_blocks, manager.max_model_len)
+        _validate_smallest_history(manager, layout, block_size, max_blocks)
         policy = EagerUserKVPolicy()
     else:
         platform = get_current_gr_platform(required=False)

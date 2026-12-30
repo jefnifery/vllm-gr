@@ -604,8 +604,17 @@ def test_hybrid_user_kv_startup_requires_room_for_one_history() -> None:
         _hybrid_user_kv(20, max_blocks=2)
     with pytest.raises(ValueError, match="max_model_len >= 11, got 10"):
         _hybrid_user_kv(20, max_model_len=10)
-    # The smallest accepted limits can save a history and reuse it.
-    scheduler, cache = _hybrid_user_kv(20, max_blocks=3, max_model_len=11)
+    # Populate needs 1 page, 2 final states and 2 checkpoints. Reuse pins the
+    # 3 history blocks and copies each one. The null block is not usable.
+    for num_blocks in (5, 6):
+        with pytest.raises(ValueError, match="needs 6 native KV blocks"):
+            _hybrid_user_kv(num_blocks, max_blocks=3, max_model_len=11)
+
+
+@pytest.mark.l1
+@pytest.mark.parametrize("num_blocks", [7, 20])
+def test_hybrid_user_kv_smallest_limits_save_and_reuse_a_history(num_blocks: int) -> None:
+    scheduler, cache = _hybrid_user_kv(num_blocks, max_blocks=3, max_model_len=11)
     history = list(range(8))
     _save_hybrid_history(scheduler, [*history, 1], history, max_tokens=1)
     assert len(cache._entries) == 1

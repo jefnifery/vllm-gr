@@ -242,7 +242,7 @@ def _prefill_token_budget(scheduler: Any) -> int:
     return input_budget if scheduled_budget is None else min(input_budget, scheduled_budget)
 
 
-def _get_num_hybrid_blocks_to_allocate(
+def get_num_hybrid_blocks_to_allocate(
     manager: Any,
     request_id: str,
     num_prompt_tokens: int,
@@ -302,7 +302,7 @@ def _first_prefill_cache_pins(
                         (block.block_id, block) for block in group if not block.is_null
                     )
                 new_blocks += cache.num_checkpoint_blocks(owner.user_kv)
-            new_blocks += _get_num_hybrid_blocks_to_allocate(
+            new_blocks += get_num_hybrid_blocks_to_allocate(
                 manager,
                 request_id,
                 request.num_prompt_tokens,
@@ -372,7 +372,7 @@ def _only_cold_prefill_fits(scheduler: Any, owner: GRSessionState, cache: UserKV
         return False
     request = scheduler.requests[owner.request_ids[0]]
     manager = scheduler.kv_cache_manager
-    blocks = _get_num_hybrid_blocks_to_allocate(
+    blocks = get_num_hybrid_blocks_to_allocate(
         manager,
         request.request_id,
         request.num_prompt_tokens,
@@ -848,7 +848,7 @@ def _prepare_validated_session(scheduler: Any, request: BeamBatchRequest) -> GRS
                 # Cached or evictable history can change the need, so first Prefill checks it.
                 continue
             if mapping is not None:
-                required_blocks += _get_num_hybrid_blocks_to_allocate(
+                required_blocks += get_num_hybrid_blocks_to_allocate(
                     manager, engine_request.request_id, num_prompt_tokens, 0, lookahead=decode_steps
                 )
             else:
