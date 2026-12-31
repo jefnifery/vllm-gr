@@ -668,6 +668,49 @@ def test_session_init_binding_rejected_before_writes(fault):
     torch.testing.assert_close(owner.beam.state.sequence, before)
 
 
+@pytest.mark.l2
+@pytest.mark.gpu_test
+@pytest.mark.parametrize("fault", ["none", "uninitialized", "finished", "error", "step", "count"])
+@pytest.mark.parametrize("step", [0, 1])
+def test_single_decode_matches_batched_binding(step, fault):
+    from vllm_gr.v1.worker.cuda import gr_inputs
+
+    owner = runtime()
+    state = owner.beam.state
+    state.is_initialized[0] = fault != "uninitialized"
+    state.is_finished[0] = fault == "finished"
+    state.error_code[0] = 3 if fault == "error" else 0
+    state.num_generated_tokens[0] = step + 1 + int(fault == "count")
+    state.num_decode_steps[0] = step + int(fault == "step")
+    state.active_mask[0] = torch.tensor([True, False, True, False], device="cuda")
+    state.input_ids[0] = torch.arange(4, device="cuda") + 10
+    state.sequence[0].copy_(
+        torch.arange(state.sequence[0].numel(), device="cuda").view_as(state.sequence[0])
+    )
+    buffers = GRInputBuffers(4, 64, 16, "cuda")
+    prepared = buffers.prepare_cpu(metadata(step + 1), owner.binding, block_ids=[[1]], slot=0)
+    owner.device_positions = buffers.upload(prepared)["positions"]
+    outputs = (
+        owner.input_ids,
+        owner.positions,
+        owner.execution_mask,
+        owner.prefixes,
+        owner.beam.session.context.decode_step_buf,
+        owner.metadata.suffix_seqlens_kv_device,
+        owner.metadata.suffix_cu_seqlens_k_device,
+    )
+    initial = state.error_code.clone()
+    gr_inputs._bind_device_inputs_torch(owner, 4, step)
+    expected = [x.clone() for x in (*outputs, state.error_code)]
+    state.error_code.copy_(initial)
+    for x in outputs:
+        x.fill_(1)
+    with patch.object(gr_inputs, "_bind_device_inputs_torch", side_effect=AssertionError):
+        bind_device_inputs(prepared, owner)
+    for actual, reference in zip((*outputs, state.error_code), expected):
+        torch.testing.assert_close(actual, reference, rtol=0, atol=0)
+
+
 def test_device_binding_preserves_surrounding_storage_and_strided_prefix():
     owner = runtime()
     s = owner.beam.state
@@ -879,6 +922,30 @@ def test_workspace_bounds_and_exclusive_shared_scratch():
         second.initialize_from_prefill(*values)
 
 
+@pytest.mark.l2
+@pytest.mark.gpu_test
+def test_admitted_decode_view_survives_through_sampling():
+    from vllm_gr.v1.beam.execution_batch import BeamBatchExecutionView
+
+    owner = runtime()
+    owner.worker.parallel_config = SimpleNamespace()
+    owner.worker.model_config = SimpleNamespace(
+        max_model_len=64, get_num_attention_heads=lambda _: 1, get_num_kv_heads=lambda _: 1
+    )
+    owner.admit(dispatch(metadata()))
+    owner.logits = torch.zeros((1, 6), device="cuda", dtype=torch.float16)
+    owner.sample().get_output()
+    stage = replace(metadata(1), kv_blocks=((1,),))
+    entry = owner.admit(dispatch(stage)).entries[0]
+    with patch.object(BeamBatchExecutionView, "from_stage_metadata", side_effect=AssertionError):
+        owner.prepared = owner.prepare_cpu(entry, 0)
+        assert owner.prepared.batch_view is entry.view
+        owner._bind_attention(stage)
+        owner.prepare_decode(entry)
+        owner.logits = torch.zeros((4, 6), device="cuda", dtype=torch.float16)
+        owner.sample().get_output()
+
+
 def test_fresh_metadata_updates_contents_without_changing_graph_addresses():
     owner = runtime()
     owner.metadata = None
@@ -900,6 +967,8 @@ def test_fresh_metadata_updates_contents_without_changing_graph_addresses():
     owner.prepared = owner.prepare_cpu(changed, 1)
     owner._bind_attention(changed)
     assert owner.metadata is not old
+    assert owner.metadata.beam_session is old.beam_session
+    assert owner.metadata.beam_session.pools is old.beam_session.pools
     assert owner.graph is graph
     assert owner.metadata.prefix_block_table.data_ptr() == old.prefix_block_table.data_ptr()
     assert owner.metadata.prefix_seqlens_kv_device.tolist() == [8]

@@ -3,23 +3,55 @@
 
 """Eligibility for decoding a prompt independently of its generated suffix."""
 
-from collections.abc import Sequence
-from typing import Any
+from __future__ import annotations
+
+from functools import cache
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from tokenizers import Tokenizer
+    from tokenizers.decoders import ByteLevel
+    from transformers import PreTrainedTokenizerFast
 
 
-def can_share_prompt_decode(tokenizer: Any, prepared_prompt: Sequence[int]) -> bool:
-    try:
-        from tokenizers.decoders import ByteLevel
-        from transformers import Qwen2TokenizerFast
+@cache
+def _decoder_types() -> tuple[type[Tokenizer], type[ByteLevel], type[PreTrainedTokenizerFast]]:
+    from tokenizers import Tokenizer
+    from tokenizers.decoders import ByteLevel
+    from transformers import PreTrainedTokenizerFast
 
-        if (
-            isinstance(tokenizer, Qwen2TokenizerFast)
-            and isinstance(tokenizer.backend_tokenizer.decoder, ByteLevel)
-            and not tokenizer.clean_up_tokenization_spaces
-            and len(prepared_prompt) > 0
-        ):
-            final_prompt_token = tokenizer.convert_ids_to_tokens(int(prepared_prompt[-1]))
-            return bool(final_prompt_token) and final_prompt_token.isascii()
-    except (AttributeError, ImportError):
-        pass
-    return False
+    return Tokenizer, ByteLevel, PreTrainedTokenizerFast
+
+
+@cache
+def _pool_mixin() -> type | None:
+    from vllm.tokenizers import hf
+
+    return getattr(hf, "ThreadSafeHFTokenizerMixin", None)
+
+
+def get_bytelevel_decoder(tokenizer: Any) -> Tokenizer | None:
+    """Cache only imported types. Recheck mutable state on each lazy read."""
+    backend = getattr(tokenizer, "_tokenizer", None)
+    if backend is None or getattr(tokenizer, "clean_up_tokenization_spaces", False):
+        return None
+
+    native, bytelevel, hf_fast = _decoder_types()
+    if type(backend) is not native or type(backend.decoder) is not bytelevel:
+        return None
+    if not isinstance(tokenizer, hf_fast):
+        return None
+
+    # vLLM's tokenizer pool forwards public calls to copies of its first base.
+    cls = type(tokenizer)
+    if cls.__module__ == "vllm.tokenizers.hf" and _pool_mixin() in cls.__bases__:
+        cls = cls.__bases__[0]
+    overrides = vars(tokenizer)
+    if (
+        "decode" in overrides
+        or "_decode" in overrides
+        or cls.decode is not hf_fast.decode
+        or cls._decode is not hf_fast._decode
+    ):
+        return None
+    return backend

@@ -197,13 +197,21 @@ These views hold no request IDs, native cache bindings or execution
 progress. Only the current stage owner can use the workspace. Retirement
 drops the prompt bindings after the Worker and output consumers drain.
 
+For each admitted Decode dispatch the CUDA runner shares one immutable
+execution view across input preparation, device binding and sampling.
+Fixed-width steps in a session also reuse the attention batch and its
+reshaped KV pool views. Each step still uploads its own block IDs and
+lengths and receives a fresh metadata object. Release and rebinding drop
+the batch reference.
+
 ### Hybrid Decode CUDA graphs
 
 With [Decode graphs enabled](../../configuration/README.md#qwen35-text-beam-search-on-cuda),
 the CUDA V2 runner uses the same Beam graph registry as OneRec. At startup
 it retains one forward graph per successfully captured batch size and fixed
 Beam width. Capture uses masked lanes and empty prompt bindings. Each batch
-that needs Decode fills the slot table before eager Prefill. The addresses stay fixed
+that needs Decode fills the slot table before [Prefill](cuda_prefill_graph.md#hybrid-beam-prefill).
+The addresses stay fixed
 across batches, while the slot IDs follow the current prompt order.
 
 Parent resolution runs outside the graph. It writes the current step and

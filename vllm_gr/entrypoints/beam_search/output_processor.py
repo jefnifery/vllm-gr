@@ -17,7 +17,7 @@ from vllm_gr.entrypoints.beam_search.protocol import (
     OnlineBeamSearchRequest,
 )
 from vllm_gr.entrypoints.common.detokenization import fast_batch_decode, fast_decode
-from vllm_gr.models.tokenizer import can_share_prompt_decode
+from vllm_gr.models.tokenizer import get_bytelevel_decoder
 from vllm_gr.outputs import CompactBeamSearchOutput, CompactBeamSearchSequence
 from vllm_gr.v1.beam.batch_contracts import (
     BeamBatchFailure,
@@ -130,30 +130,41 @@ def _output_suffix(sequence: BeamOutputSequence, end_token_id: int | None) -> li
 class _V1BeamTailMaterializer:
     """Populate one V1 Beam on first public access using PR380's lazy class."""
 
-    __slots__ = ("_tokenizer", "_prepared", "_shared_prompt", "_prompt_text")
+    __slots__ = ("_tokenizer", "_prepared", "_prompt_backend", "_prompt_text", "_sequence_type")
 
     def __init__(self, tokenizer: Any, prepared_prompt: list[int]) -> None:
+        from vllm.entrypoints.generate.beam_search.utils import BeamSearchSequence
+
+        self._sequence_type = BeamSearchSequence
         self._tokenizer = tokenizer
         # Materialized once per request; Beams only copy the reference list.
         self._prepared = prepared_prompt
-        self._shared_prompt: bool | None = None
+        self._prompt_backend: object | None = None
         self._prompt_text: str | None = None
 
-    def __call__(self, beam: Any, suffix: tuple[int, ...]) -> None:
-        from vllm.entrypoints.generate.beam_search.utils import BeamSearchSequence
+    def _decode(self, full: list[int], suffix: list[int]) -> str:
+        # Decoder overrides and cleanup can change between two lazy reads.
+        backend = get_bytelevel_decoder(self._tokenizer)
+        if backend is None or not self._prepared:
+            return fast_decode(self._tokenizer, full)
 
-        full = self._prepared.copy()
-        full.extend(suffix)
-        if self._shared_prompt is None:
-            self._shared_prompt = can_share_prompt_decode(self._tokenizer, self._prepared)
-        if self._shared_prompt:
-            if self._prompt_text is None:
-                self._prompt_text = fast_decode(self._tokenizer, self._prepared)
-            text = self._prompt_text + fast_decode(self._tokenizer, suffix)
-        else:
-            text = fast_decode(self._tokenizer, full)
+        if backend is not self._prompt_backend:
+            prefix = backend.decode(self._prepared, skip_special_tokens=False)
+            # ByteLevel concatenates bytes before lossy UTF-8 decoding. An
+            # incomplete final character produces U+FFFD and may be completed
+            # by the suffix. Decode the whole sequence in that case.
+            self._prompt_text = None if prefix.endswith("\ufffd") else prefix
+            self._prompt_backend = backend
+        if self._prompt_text is None:
+            return backend.decode(full, skip_special_tokens=False)
+        return self._prompt_text + backend.decode(suffix, skip_special_tokens=False)
+
+    def __call__(self, beam: Any, suffix: tuple[int, ...]) -> None:
+        tail = list(suffix)
+        full = self._prepared + tail
+        text = self._decode(full, tail)
         # Promote before writing so the lazy setters cannot re-enter this call.
-        beam.__class__ = BeamSearchSequence
+        beam.__class__ = self._sequence_type
         beam.tokens = full
         beam.text = text
 
