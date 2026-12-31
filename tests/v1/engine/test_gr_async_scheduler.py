@@ -152,8 +152,8 @@ def _acknowledge_retirement(scheduler, session):
     )
 
 
-def _checkpointed_groups(groups):
-    """Give GDN groups the native layout for prefix caching: one checkpoint per 8 tokens."""
+def _checkpointed_groups(groups, alignment):
+    """Give GDN groups the native layout for prefix caching."""
     result = []
     for group in groups:
         if group.manager_cls is MambaManager:
@@ -162,7 +162,7 @@ def _checkpointed_groups(groups):
                     replace(spec, block_size=16),
                     enable_prefix_caching=True,
                     num_prefill_checkpoint_blocks=1,
-                    prefill_checkpoint_alignment=8,
+                    prefill_checkpoint_alignment=alignment,
                 )
                 for name, spec in group.kv_cache_specs.items()
             }
@@ -179,6 +179,7 @@ def _hybrid_scheduler(
     num_blocks: int = 4,
     batch_sizes: tuple[int, ...] = (1,),
     user_kv: bool = False,
+    checkpoint_alignment: int = 8,
 ):
     gr, _, _ = resolve_startup_config(
         {"attention-config": {"backend": "CUSTOM"}},
@@ -224,7 +225,7 @@ def _hybrid_scheduler(
     )
     groups = qwen35_groups(config.model_config)
     if user_kv:
-        groups = _checkpointed_groups(groups)
+        groups = _checkpointed_groups(groups, checkpoint_alignment)
     groups.insert(full_attention_group_id, groups.pop(1))
 
     class NativeScheduler(SimpleNamespace):
@@ -572,8 +573,14 @@ def test_hybrid_user_kv_releases_unpublished_states_and_skips_one_token_suffix()
         _allocate_hybrid_prefill(scheduler, "populate", list(range(7)), list(range(7)))
 
 
-def _hybrid_user_kv(num_blocks, *, max_blocks=8, max_model_len=256):
-    scheduler = _hybrid_scheduler(moe=False, max_steps=3, num_blocks=num_blocks, user_kv=True)
+def _hybrid_user_kv(num_blocks, *, max_blocks=8, max_model_len=256, checkpoint_alignment=8):
+    scheduler = _hybrid_scheduler(
+        moe=False,
+        max_steps=3,
+        num_blocks=num_blocks,
+        user_kv=True,
+        checkpoint_alignment=checkpoint_alignment,
+    )
     scheduler.max_num_scheduled_tokens = 4096
     scheduler.kv_cache_manager.max_model_len = max_model_len
     engine = SimpleNamespace(
@@ -622,6 +629,31 @@ def test_hybrid_user_kv_smallest_limits_save_and_reuse_a_history(num_blocks: int
         scheduler, "reuse", [*history, 1, 2], history, max_tokens=1
     )
     assert computed == 8
+
+
+@pytest.mark.l1
+def test_hybrid_user_kv_keeps_the_longest_checkpoint_of_one_history() -> None:
+    scheduler, cache = _hybrid_user_kv(40, max_blocks=10, checkpoint_alignment=64)
+    pool = scheduler.kv_cache_manager.block_pool
+    history = list(range(128))
+    snapshots = []
+    # A checkpoint falls strictly inside the prompt, so 128 tokens can save only 64.
+    for prompt_length, saved_tokens in ((128, 64), (130, 128), (128, 128)):
+        _save_hybrid_history(scheduler, list(range(prompt_length)), history)
+        (saved,) = cache._entries.values()
+        snapshots.append([block.block_id for block in saved.blocks])
+        # One attention page per 16 tokens and 2 states. Everything else is free again.
+        assert len(saved.blocks) == cache._resident_blocks == saved_tokens // 16 + 2
+        assert all(block.ref_cnt == 1 for block in saved.blocks)
+        assert pool.get_num_free_blocks() == 39 - len(saved.blocks)
+
+        session, native, computed = _allocate_hybrid_prefill(
+            scheduler, "reuse", list(range(130)), history
+        )
+        assert computed == saved_tokens
+        pool.free_blocks(scheduler.kv_cache_manager.take_kv_cache_block_copies()[1])
+        _finish_hybrid_request(scheduler, session, native)
+    assert snapshots[2] == snapshots[1]
 
 
 @pytest.mark.l1
