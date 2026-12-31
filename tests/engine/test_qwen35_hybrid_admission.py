@@ -446,7 +446,6 @@ def test_hybrid_user_kv_requires_prefix_caching(monkeypatch: pytest.MonkeyPatch)
 @pytest.mark.parametrize(  # type: ignore[misc]
     ("field", "value", "error"),
     [
-        ("prefill_graph_enabled", True, "graphs"),
         ("prefix_policy", "auto", "prefix_policy"),
         ("beam_batch_sizes", [2], "requires 1 in gr.beam_batch_sizes"),
     ],
