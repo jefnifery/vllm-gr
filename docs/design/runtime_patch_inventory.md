@@ -249,6 +249,8 @@ native prefix cache, including `cache_blocks_on_free` on each group manager.
 While it estimates or allocates blocks for these requests, the scheduler also
 clears `MambaManager.has_prefill_checkpoint_blocks`. Native code never creates
 their checkpoints, so counting them would reject requests that fit.
+To save a history, it registers its own checkpoint blocks in
+`MambaManager._pending_prefill_checkpoints`.
 
 The scheduler delegates User KV work to the Beam scheduler lifecycle.
 During native scheduling, it supplies computed blocks and retries allocation

@@ -69,8 +69,9 @@ def prepare_sizing_slots(runner: Any, batch: InputBatch, tables: tuple[torch.Ten
         dtype=torch.int32,
         device=runner.device,
     )
+    # With prefix caching, native code reads the column of the last block.
     for offset, group in enumerate(groups):
-        tables[group][: batch.num_reqs, 0].copy_(first + offset)
+        tables[group][: batch.num_reqs].copy_((first + offset)[:, None])
 
 
 def reserve_profile_slots(runner: Any, config: KVCacheConfig) -> None:

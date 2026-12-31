@@ -736,15 +736,17 @@ def test_gdn_sizing_slots_follow_requests_across_reordering(
     tables = tuple(torch.zeros(2, 2, dtype=torch.int32) for _ in range(3))
     first = SimpleNamespace(num_reqs=1, req_ids=["r0"])
     prepare_sizing_slots(runner, first, tables)
-    assert [t[0, 0].item() for t in tables] == [1, 0, 2]
+    assert [t[0].tolist() for t in tables] == [[1, 1], [0, 0], [2, 2]]
     runner.req_states.req_id_to_index["r1"] = 3
     for indices in ([1, 0], [0, 1]):
         ids = torch.tensor(indices, dtype=torch.int32)
         batch = SimpleNamespace(num_reqs=2, req_ids=[f"r{i}" for i in indices])
         prepare_sizing_slots(runner, batch, tables)
-        assert torch.equal(tables[0][:, 0], ids * 2 + 1)
-        assert torch.equal(tables[2][:, 0], ids * 2 + 2)
-        assert not tables[1].any() and not any(table[:, 1].any() for table in tables)
+        # Prefix caching reads the last block's column, so every column holds the slot.
+        for column in range(2):
+            assert torch.equal(tables[0][:, column], ids * 2 + 1)
+            assert torch.equal(tables[2][:, column], ids * 2 + 2)
+        assert not tables[1].any()
 
 
 pytestmark = pytest.mark.cpu_test

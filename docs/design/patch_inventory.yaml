@@ -214,8 +214,8 @@ patches:
   process_roles:
   - engine_core
   target: KVCacheManager.allocate_slots, get_computed_blocks and cache_blocks, coordinator.cache_blocks,
-    SingleTypeKVCacheManager.cache_blocks_on_free and MambaManager.has_prefill_checkpoint_blocks
-    for hybrid models
+    SingleTypeKVCacheManager.cache_blocks_on_free, MambaManager.has_prefill_checkpoint_blocks
+    and MambaManager._pending_prefill_checkpoints for hybrid models
   risk: critical
   contract: scheduler-contract
   removal_condition: native hooks cover per-request KV reservation, prompt publication and queue filtering
